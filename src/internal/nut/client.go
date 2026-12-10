@@ -3,6 +3,7 @@ package nut
 import (
 	"bufio"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"log/slog"
 	"net"
@@ -27,14 +28,31 @@ var (
 	sessionTimeout = 10 * time.Second
 )
 
+// rootCAs is the CA pool the NUT server's certificate is verified against;
+// nil means the system's roots (on Linux, SSL_CERT_FILE or SSL_CERT_DIR can
+// point those at a mounted CA). A variable so tests can trust their own CA.
+var rootCAs *x509.CertPool
+
+// tlsConfig is the client config for both "tls" and "starttls" modes, built
+// in one place so they can't drift apart. ServerName is what the server's
+// certificate is checked against: tls.DialWithDialer would fill it in from
+// the address, but tls.Client (STARTTLS) can't, and refuses to start a
+// verified handshake without it. An IP address works too, if it's in the
+// certificate's SANs.
+func tlsConfig(host string, tlsSkipVerify bool) *tls.Config {
+	return &tls.Config{
+		ServerName:         host,
+		RootCAs:            rootCAs,
+		InsecureSkipVerify: tlsSkipVerify, //nolint:gosec // intentional per config
+	}
+}
+
 func connect(host string, port int, tlsMode string, tlsSkipVerify bool) (net.Conn, error) {
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
 	dialer := &net.Dialer{Timeout: dialTimeout}
 
 	if tlsMode == "tls" {
-		conn, err := tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{
-			InsecureSkipVerify: tlsSkipVerify, //nolint:gosec // intentional per config
-		})
+		conn, err := tls.DialWithDialer(dialer, "tcp", addr, tlsConfig(host, tlsSkipVerify))
 		if err != nil {
 			return nil, fmt.Errorf("connecting to %s: %w", addr, err)
 		}
@@ -57,7 +75,7 @@ func connect(host string, port int, tlsMode string, tlsSkipVerify bool) (net.Con
 	}
 
 	if tlsMode == "starttls" {
-		tlsConn, err := startTLS(conn, tlsSkipVerify)
+		tlsConn, err := startTLS(conn, tlsConfig(host, tlsSkipVerify))
 		if err != nil {
 			util.CloseCleanly(conn)
 			return nil, err
@@ -68,7 +86,7 @@ func connect(host string, port int, tlsMode string, tlsSkipVerify bool) (net.Con
 	return conn, nil
 }
 
-func startTLS(conn net.Conn, tlsSkipVerify bool) (net.Conn, error) {
+func startTLS(conn net.Conn, config *tls.Config) (net.Conn, error) {
 	if _, err := fmt.Fprintf(conn, "STARTTLS\n"); err != nil {
 		return nil, fmt.Errorf("sending STARTTLS: %w", err)
 	}
@@ -81,9 +99,7 @@ func startTLS(conn net.Conn, tlsSkipVerify bool) (net.Conn, error) {
 	if !strings.HasPrefix(resp, "OK") {
 		return nil, fmt.Errorf("STARTTLS rejected: %s", resp)
 	}
-	tlsConn := tls.Client(conn, &tls.Config{
-		InsecureSkipVerify: tlsSkipVerify, //nolint:gosec // intentional per config
-	})
+	tlsConn := tls.Client(conn, config)
 	if err := tlsConn.Handshake(); err != nil {
 		return nil, fmt.Errorf("TLS handshake: %w", err)
 	}
