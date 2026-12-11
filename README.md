@@ -232,6 +232,12 @@ Client: LOGOUT\n
 
 Supports all four combinations of TLS/plain and authenticated/unauthenticated.
 
+In `tls` and `starttls` modes the server's certificate is verified unless `tls_skip_verify` is set: it has to chain to a
+trusted CA and name the configured `host` (a DNS name, or an IP address listed in its SANs). The image is built
+`FROM scratch` with no CA bundle, so to verify a NUT server's certificate, mount its CA certificate into the container
+and point `SSL_CERT_FILE` at it. That file replaces the system roots for the whole process, so add any CA the InfluxDB
+output needs to it too.
+
 Per-connection flow:
 1. Dial TCP (plain, TLS, or plain then STARTTLS, per config). The connect (plus the TLS handshake in `tls` mode) times
    out after 5s; everything after it shares one 10s deadline, so a hung server fails that poll instead of stalling

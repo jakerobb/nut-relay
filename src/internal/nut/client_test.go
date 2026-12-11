@@ -2,10 +2,17 @@ package nut
 
 import (
 	"bufio"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math/big"
 	"net"
 	"strings"
 	"testing"
@@ -88,16 +95,7 @@ func startFakeNUTServer(t *testing.T, upsName string, vars map[string]string, re
 	}
 
 	t.Cleanup(func() { util.CloseCleanly(ln) })
-
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go handleFakeNUT(conn, upsName, vars, requireAuth)
-		}
-	}()
+	serveFakeNUT(ln, upsName, vars, requireAuth, nil)
 
 	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
 	port := 0
@@ -108,8 +106,23 @@ func startFakeNUTServer(t *testing.T, upsName string, vars map[string]string, re
 	return host, port, err
 }
 
-func handleFakeNUT(conn net.Conn, upsName string, vars map[string]string, requireAuth bool) {
-	defer util.CloseCleanly(conn)
+// serveFakeNUT accepts connections on ln and answers each as a NUT server.
+// starttls, if not nil, is the server's TLS config for STARTTLS; without it
+// STARTTLS is refused.
+func serveFakeNUT(ln net.Listener, upsName string, vars map[string]string, requireAuth bool, starttls *tls.Config) {
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go handleFakeNUT(conn, upsName, vars, requireAuth, starttls)
+		}
+	}()
+}
+
+func handleFakeNUT(conn net.Conn, upsName string, vars map[string]string, requireAuth bool, starttls *tls.Config) {
+	defer func() { util.CloseCleanly(conn) }()
 	r := bufio.NewReader(conn)
 
 	send := func(s string) {
@@ -129,6 +142,18 @@ func handleFakeNUT(conn net.Conn, upsName string, vars map[string]string, requir
 		line = strings.TrimRight(line, "\r\n")
 
 		switch {
+		case line == "STARTTLS":
+			if starttls == nil {
+				send("ERR FEATURE-NOT-CONFIGURED")
+				continue
+			}
+			send("OK STARTTLS")
+			tlsConn := tls.Server(conn, starttls)
+			if err := tlsConn.Handshake(); err != nil {
+				return
+			}
+			conn = tlsConn
+			r = bufio.NewReader(conn)
 		case strings.HasPrefix(line, "USERNAME "):
 			send("OK")
 		case strings.HasPrefix(line, "PASSWORD "):
@@ -280,5 +305,156 @@ func TestFetchVars_BareERR(t *testing.T) {
 	_, err = FetchVars(addr.IP.String(), addr.Port, "wrong-name", "plain", false, "", "")
 	if err == nil || !strings.Contains(err.Error(), "NUT error: ERR") {
 		t.Errorf("FetchVars: expected a NUT error for a bare ERR, got %v", err)
+	}
+}
+
+// newTestCert makes a throwaway CA and a server certificate it signed for the
+// given IP addresses and DNS names. It returns the certificate and a pool
+// that trusts the CA.
+func newTestCert(t *testing.T, ips []net.IP, dnsNames []string) (tls.Certificate, *x509.CertPool) {
+	t.Helper()
+	now := time.Now()
+
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("CA key: %v", err)
+	}
+	caTemplate := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "nut-relay test CA"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("CA certificate: %v", err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatalf("parsing CA certificate: %v", err)
+	}
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("server key: %v", err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "nut-relay test server"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  ips,
+		DNSNames:     dnsNames,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, caCert, &key.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("server certificate: %v", err)
+	}
+
+	pool := x509.NewCertPool()
+	pool.AddCert(caCert)
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, pool
+}
+
+// useRootCAs makes the client verify against pool for the rest of the test.
+func useRootCAs(t *testing.T, pool *x509.CertPool) {
+	t.Helper()
+	old := rootCAs
+	rootCAs = pool
+	t.Cleanup(func() { rootCAs = old })
+}
+
+// startFakeNUTServerTLS starts a fake NUT server that serves cert: from the
+// first byte in "tls" mode, or after STARTTLS (answered "OK STARTTLS", as
+// upsd does) in "starttls" mode.
+func startFakeNUTServerTLS(t *testing.T, mode string, cert tls.Certificate, upsName string, vars map[string]string) (string, int) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { util.CloseCleanly(ln) })
+
+	serverConfig := &tls.Config{Certificates: []tls.Certificate{cert}}
+	switch mode {
+	case "tls":
+		serveFakeNUT(tls.NewListener(ln, serverConfig), upsName, vars, false, nil)
+	case "starttls":
+		serveFakeNUT(ln, upsName, vars, false, serverConfig)
+	default:
+		t.Fatalf("unknown TLS mode %q", mode)
+	}
+
+	addr := ln.Addr().(*net.TCPAddr)
+	return addr.IP.String(), addr.Port
+}
+
+// TestFetchVars_TLSVerification checks that both TLS modes verify the
+// server's certificate against the CA pool and the configured host, and
+// that tls_skip_verify still turns that off. STARTTLS with verification on
+// used to fail every poll before the handshake started ("either ServerName
+// or InsecureSkipVerify must be specified").
+func TestFetchVars_TLSVerification(t *testing.T) {
+	upsName := "office-ups"
+	want := map[string]string{"battery.charge": "97", "ups.status": "OL"}
+	loopback := []net.IP{net.IPv4(127, 0, 0, 1)}
+
+	isUnknownAuthority := func(err error) bool {
+		var e x509.UnknownAuthorityError
+		return errors.As(err, &e)
+	}
+	isHostnameMismatch := func(err error) bool {
+		var e x509.HostnameError
+		return errors.As(err, &e)
+	}
+
+	tests := []struct {
+		name       string
+		ips        []net.IP
+		dnsNames   []string
+		trustCA    bool
+		skipVerify bool
+		wantErr    func(error) bool // nil: the poll should succeed
+	}{
+		{name: "trusted CA", ips: loopback, trustCA: true},
+		{name: "untrusted CA", ips: loopback, wantErr: isUnknownAuthority},
+		{name: "untrusted CA with skip verify", ips: loopback, skipVerify: true},
+		{name: "certificate for another host", dnsNames: []string{"nut.example"}, trustCA: true, wantErr: isHostnameMismatch},
+	}
+
+	for _, mode := range []string{"tls", "starttls"} {
+		for _, tc := range tests {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				cert, pool := newTestCert(t, tc.ips, tc.dnsNames)
+				if tc.trustCA {
+					useRootCAs(t, pool)
+				} else {
+					useRootCAs(t, x509.NewCertPool())
+				}
+				host, port := startFakeNUTServerTLS(t, mode, cert, upsName, want)
+
+				got, err := FetchVars(host, port, upsName, mode, tc.skipVerify, "", "")
+
+				if tc.wantErr != nil {
+					if err == nil || !tc.wantErr(err) {
+						t.Fatalf("FetchVars: expected a certificate error, got %v", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("FetchVars: %v", err)
+				}
+				for k, v := range want {
+					if got[k] != v {
+						t.Errorf("var %s: got %q, want %q", k, got[k], v)
+					}
+				}
+			})
+		}
 	}
 }
