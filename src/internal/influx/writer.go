@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -24,10 +25,13 @@ type Writer struct {
 
 // New creates a new Writer.
 func New(baseURL, token, org, bucket, measurement string, mappings []config.FieldMapping) *Writer {
-	url := fmt.Sprintf("%s/api/v2/write?org=%s&bucket=%s&precision=ns",
-		strings.TrimRight(baseURL, "/"), org, bucket)
+	query := url.Values{
+		"org":       {org},
+		"bucket":    {bucket},
+		"precision": {"ns"},
+	}
 	return &Writer{
-		url:         url,
+		url:         strings.TrimRight(baseURL, "/") + "/api/v2/write?" + query.Encode(),
 		token:       token,
 		measurement: measurement,
 		mappings:    mappings,
@@ -79,11 +83,7 @@ func bodyAsString(resp *http.Response) string {
 // Field values must be float64, int64, or string — the types BuildPoint produces.
 // Returns an empty string if there are no fields to write.
 func BuildLine(measurement string, stats *Point) string {
-	// Tags: ups_label, serial (escape special chars)
-	tags := fmt.Sprintf(",ups_label=%s,serial=%s",
-		escapeTag(stats.Label),
-		escapeTag(stats.Serial),
-	)
+	tags := buildTag("ups_label", stats.Label) + buildTag("serial", stats.Serial)
 
 	var fields []string
 	for name, value := range stats.Fields {
@@ -105,15 +105,32 @@ func BuildLine(measurement string, stats *Point) string {
 	return fmt.Sprintf("%s%s %s %d", measurement, tags, strings.Join(fields, ","), timestamp)
 }
 
+// buildTag returns ",key=value", or an empty string if there is no value:
+// InfluxDB rejects the whole line if any tag's value is empty.
+func buildTag(key, value string) string {
+	value = escapeTag(value)
+	if value == "" {
+		return ""
+	}
+	return fmt.Sprintf(",%s=%s", key, value)
+}
+
 // escapeTag escapes special characters in InfluxDB line protocol tag keys/values.
+//
+// Backslashes aren't escaped, because InfluxDB doesn't unescape them in tags: \\
+// would be stored as two backslashes. A trailing one can't be written at all (it
+// would escape the comma or space that ends the value), so it's dropped.
 func escapeTag(s string) string {
+	s = strings.TrimRight(s, `\`)
 	s = strings.ReplaceAll(s, `,`, `\,`)
 	s = strings.ReplaceAll(s, `=`, `\=`)
 	s = strings.ReplaceAll(s, ` `, `\ `)
 	return s
 }
 
-// escapeStringField escapes double quotes within a string field value.
+// escapeStringField escapes backslashes and double quotes within a string field
+// value. Backslashes go first, so the ones added for quotes aren't escaped again.
 func escapeStringField(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
 	return strings.ReplaceAll(s, `"`, `\"`)
 }

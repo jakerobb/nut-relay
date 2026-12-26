@@ -5,6 +5,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -107,10 +109,77 @@ func TestBuildLine_StringFieldEscaping(t *testing.T) {
 	}
 }
 
+func TestBuildLine_EmptySerialOmitted(t *testing.T) {
+	stats := &Point{
+		Label:       "rack",
+		CollectedAt: time.Unix(1, 0),
+		Fields:      map[string]any{"ups_status": "OL"},
+	}
+
+	line := BuildLine("upsd", stats)
+
+	if want := `upsd,ups_label=rack ups_status="OL" 1000000000`; line != want {
+		t.Errorf("got %s, want %s", line, want)
+	}
+}
+
+func TestBuildLine_Backslashes(t *testing.T) {
+	tests := []struct {
+		name          string
+		serial, model string
+		want          string
+	}{
+		{"field ending in a backslash", "S1", `C:\`, `upsd,ups_label=rack,serial=S1 model="C:\\" 1000000000`},
+		{"field with a backslash before a quote", "S1", `a\"b`, `upsd,ups_label=rack,serial=S1 model="a\\\"b" 1000000000`},
+		// InfluxDB doesn't unescape \\ in tags, so an inner backslash is written as is.
+		{"tag with an inner backslash", `A\B`, "M", `upsd,ups_label=rack,serial=A\B model="M" 1000000000`},
+		// A trailing one would escape the space that ends the tags.
+		{"tag ending in backslashes", `A\\`, "M", `upsd,ups_label=rack,serial=A model="M" 1000000000`},
+		{"tag of only a backslash", `\`, "M", `upsd,ups_label=rack model="M" 1000000000`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			line := BuildLine("upsd", &Point{
+				Label:       "rack",
+				Serial:      tt.serial,
+				CollectedAt: time.Unix(1, 0),
+				Fields:      map[string]any{"model": tt.model},
+			})
+			if line != tt.want {
+				t.Errorf("got  %s\nwant %s", line, tt.want)
+			}
+		})
+	}
+}
+
+func TestWrite_EncodesOrgAndBucket(t *testing.T) {
+	for _, name := range []string{"My Home", "a&b", "50%+#1"} {
+		t.Run(name, func(t *testing.T) {
+			var got url.Values
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				got = r.URL.Query()
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer srv.Close()
+
+			w := New(srv.URL, "tok", name, name, "upsd", config.DefaultFieldMappings)
+			if err := w.Write("rack", map[string]string{"battery.charge": "100"}, time.Now()); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+			want := url.Values{"org": {name}, "bucket": {name}, "precision": {"ns"}}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("query: got %v, want %v", got, want)
+			}
+		})
+	}
+}
+
 func TestWrite_MapsVarsAndPosts(t *testing.T) {
 	var gotPath, gotAuth, gotBody string
+	var gotQuery url.Values
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath = r.URL.RequestURI()
+		gotPath = r.URL.Path
+		gotQuery = r.URL.Query()
 		gotAuth = r.Header.Get("Authorization")
 		b, _ := io.ReadAll(r.Body)
 		gotBody = string(b)
@@ -130,8 +199,12 @@ func TestWrite_MapsVarsAndPosts(t *testing.T) {
 		t.Fatalf("Write: %v", err)
 	}
 
-	if gotPath != "/api/v2/write?org=home&bucket=telegraf&precision=ns" {
+	if gotPath != "/api/v2/write" {
 		t.Errorf("path: %s", gotPath)
+	}
+	wantQuery := url.Values{"org": {"home"}, "bucket": {"telegraf"}, "precision": {"ns"}}
+	if !reflect.DeepEqual(gotQuery, wantQuery) {
+		t.Errorf("query: got %v, want %v", gotQuery, wantQuery)
 	}
 	if gotAuth != "Token tok" {
 		t.Errorf("auth: %q", gotAuth)
