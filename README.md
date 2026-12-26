@@ -279,7 +279,9 @@ One UPS's state as a JSON object. 404 with `{"error":"not found"}` for an unknow
 
 - **Config:** unchanged. With no `output`, it's `influxdb`, and the lines written are the
   same. The file is still found at `/etc/nut-influx-relay/config.yaml`.
-- **Image:** published as both `jakerobb/nut-relay` and `jakerobb/nut-influx-relay`.
+- **Image:** now published only as `jakerobb/nut-relay`. `jakerobb/nut-influx-relay` is still
+  on Docker Hub but stopped getting updates in September 2026, including its `latest` tag, so
+  change the image name when you upgrade.
 - **JSON API:** `/ups` and `/ups/{label}` changed shape. They now return every raw NUT
   variable (`vars`) plus poll status, instead of the mapped InfluxDB fields, and list a
   UPS before its first successful poll too.
@@ -290,9 +292,9 @@ One UPS's state as a JSON object. 404 with `{"error":"not found"}` for an unknow
 
 ## Image
 
-Published to Docker Hub as `jakerobb/nut-relay` (and `jakerobb/nut-influx-relay`) on
-every push to `main`, tagged `latest` and `YYYYMMDD`, for `linux/amd64` and
-`linux/arm64`. Built from `scratch`, running as UID 65532. The build runs `go vet` and
+Published to Docker Hub as `jakerobb/nut-relay` on every push to `main`, for
+`linux/amd64` and `linux/arm64`. Each publish is tagged `latest` and with its own UTC
+timestamp, `YYYYMMDDHHMMSS`. Built from `scratch`, running as UID 65532. The build runs `go vet` and
 the tests, so a failure blocks the publish.
 
 ## Side goals
