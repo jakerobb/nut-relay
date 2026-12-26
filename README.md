@@ -138,7 +138,8 @@ output: prometheus
 On each successful poll, the configured field mappings turn NUT variables into fields,
 and one line is POSTed to InfluxDB with the v2 line protocol over HTTP (no SDK).
 
-Endpoint: `POST /api/v2/write?org=<org>&bucket=<bucket>&precision=ns`
+Endpoint: `POST /api/v2/write?org=<org>&bucket=<bucket>&precision=ns` (the org and bucket
+are URL-encoded, so names with spaces or `&` work)
 
 Headers:
 - `Authorization: Token <token>`
@@ -149,7 +150,9 @@ upsd,ups_label=rack,serial=XXXX battery_charge_percent=100,battery_runtime_secon
 ```
 
 Tags: `ups_label` (the configured label) and `serial` (always `ups.serial`, whatever the
-mappings). Fields: every mapped NUT variable the UPS reports that parses as its type.
+mappings; left out if the UPS doesn't report one). Line protocol can't represent a tag
+value ending in a backslash, so any trailing ones are dropped.
+Fields: every mapped NUT variable the UPS reports that parses as its type.
 Variables the UPS doesn't report are left out. A failed poll writes nothing, and a failed
 write is logged and doesn't affect the poll.
 
